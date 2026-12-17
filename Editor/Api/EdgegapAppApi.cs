@@ -3,6 +3,7 @@ using System.Net.Http;
 using System.Threading.Tasks;
 using Edgegap.Editor.Api.Models.Requests;
 using Edgegap.Editor.Api.Models.Results;
+using Newtonsoft.Json.Linq;
 
 namespace Edgegap.Editor.Api
 {
@@ -109,6 +110,55 @@ namespace Edgegap.Editor.Api
                 return result;
 
             return result;
+        }
+
+        /// <summary>
+        /// Creates (POST v1/app/{app}/version) or, if the version exists, updates (PATCH) an app version
+        /// that pulls an image from the Edgegap registry. No registry login is stored on the version:
+        /// `registry_profile: "Edgegap"` lets Edgegap pull with the organization's own registry login,
+        /// so the short-lived push credentials never need to be copied anywhere.
+        /// </summary>
+        /// <param name="imageRepo">"{project}/{image}", without registry host.</param>
+        public async Task<EdgegapHttpResult<UpsertAppVersionResult>> UpsertEdgegapRegistryVersion(
+            string appName,
+            string versionName,
+            string imageRepo,
+            string tag,
+            int port = EdgegapWindowMetadata.PORT_DEFAULT,
+            string protocol = "UDP")
+        {
+            JObject body = new JObject
+            {
+                ["docker_repository"] = "registry.edgegap.com",
+                ["docker_image"] = imageRepo,
+                ["docker_tag"] = tag,
+            };
+
+            // PATCH first: an existing version only gets its image updated (ports and resources stay as set)
+            HttpResponseMessage patch = await PatchAsync(
+                $"v1/app/{appName}/version/{versionName}",
+                body.ToString()
+            );
+            if (patch.StatusCode == HttpStatusCode.OK)
+                return new EdgegapHttpResult<UpsertAppVersionResult>(patch);
+
+            body["name"] = versionName;
+            body["registry_profile"] = "Edgegap"; // POST only: PATCH keeps the stored profile
+            body["req_cpu"] = 1024;
+            body["req_memory"] = 1024;
+            body["max_duration"] = 60;
+            body["ports"] = new JArray(
+                new JObject
+                {
+                    ["port"] = port,
+                    ["protocol"] = protocol,
+                    ["to_check"] = true,
+                    ["tls_upgrade"] = false,
+                    ["name"] = "Game Port",
+                }
+            );
+            HttpResponseMessage response = await PostAsync($"v1/app/{appName}/version", body.ToString());
+            return new EdgegapHttpResult<UpsertAppVersionResult>(response);
         }
 
         /// <summary>

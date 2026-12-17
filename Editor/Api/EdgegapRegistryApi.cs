@@ -3,11 +3,12 @@ using System.Net;
 using System.Net.Http;
 using System.Threading.Tasks;
 using Edgegap.Editor.Api.Models.Results;
+using Newtonsoft.Json.Linq;
 
 namespace Edgegap.Editor.Api
 {
     /// <summary>
-    /// Wraps the v1/container-registry API endpoints: Edgegap Container Registry.
+    /// Wraps the v3/container-registry (registry + short-lived credentials) and v1/container-registry (image tags) API endpoints: Edgegap Container Registry.
     /// </summary>
     public class EdgegapRegistryApi : EdgegapApiBase
     {
@@ -22,6 +23,61 @@ namespace Edgegap.Editor.Api
             : base(apiEnvironment, apiToken, logLevel) { }
 
         #region API Methods
+        /// <summary>
+        /// GET to v3/container-registry
+        /// - The organization's registry: host to log in to and project (first segment of image names).
+        /// </summary>
+        /// <returns>
+        /// Http info with GetRegistryResult data model
+        /// - Success: 200
+        /// - Fail: 404 (no registry created yet, see <see cref="CreateRegistry"/>)
+        /// </returns>
+        public async Task<EdgegapHttpResult<GetRegistryResult>> GetRegistry()
+        {
+            HttpResponseMessage response = await GetAsync("v3/container-registry");
+            return new EdgegapHttpResult<GetRegistryResult>(response); // MIRROR CHANGE: 'new()' not supported in Unity 2020
+        }
+
+        /// <summary>
+        /// POST to v3/container-registry
+        /// - Creates the organization's registry. Safe to repeat: an existing registry is returned unchanged (200 instead of 201).
+        /// </summary>
+        public async Task<EdgegapHttpResult<GetRegistryResult>> CreateRegistry()
+        {
+            HttpResponseMessage response = await PostAsync("v3/container-registry", "{}");
+            return new EdgegapHttpResult<GetRegistryResult>(response);
+        }
+
+        /// <summary>
+        /// POST to v3/container-registry/short-lived-credentials
+        /// - Credentials for `docker login`, refused by the registry after 24 hours.
+        ///   Delete them with <see cref="DeleteShortLivedCredentials"/> once the push is done.
+        /// </summary>
+        /// <param name="label">Name shown when the credentials are listed (1-64 characters).</param>
+        public async Task<EdgegapHttpResult<ShortLivedRegistryCredentialsResult>> IssueShortLivedCredentials(
+            string label = "unity-plugin"
+        )
+        {
+            string json = new JObject { ["label"] = label }.ToString();
+            HttpResponseMessage response = await PostAsync(
+                "v3/container-registry/short-lived-credentials",
+                json
+            );
+            return new EdgegapHttpResult<ShortLivedRegistryCredentialsResult>(response);
+        }
+
+        /// <summary>
+        /// DELETE to v3/container-registry/short-lived-credentials/{id}
+        /// - The registry refuses the credentials right away.
+        /// </summary>
+        public async Task<EdgegapHttpResult> DeleteShortLivedCredentials(string id)
+        {
+            HttpResponseMessage response = await DeleteAsync(
+                $"v3/container-registry/short-lived-credentials/{Uri.EscapeDataString(id)}"
+            );
+            return new EdgegapHttpResult(response);
+        }
+
         /// <summary>
         /// GET to v1/container-registry/images/{imageName}/tags
         /// - Lists one page of the tags pushed for an image in the Edgegap registry.
