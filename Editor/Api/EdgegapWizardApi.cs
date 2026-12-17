@@ -32,21 +32,6 @@ namespace Edgegap.Editor.Api
 
             return result;
         }
-        
-        /// <summary>GET to v1/wizard/registry-credentials</summary>
-        /// <returns>
-        /// - Http info with GetRegistryCredentialsResult data model
-        /// - Success: 200
-        /// - Error: Likely if called before a successful InitQuickStart(),
-        ///   or if called in a staging env. Soon, this will be available in production.
-        /// </returns>
-        public async Task<EdgegapHttpResult<GetRegistryCredentialsResult>> GetRegistryCredentials()
-        {
-            HttpResponseMessage response = await GetAsync("v1/wizard/registry-credentials");
-            EdgegapHttpResult<GetRegistryCredentialsResult> result = new EdgegapHttpResult<GetRegistryCredentialsResult>(response); // MIRROR CHANGE: 'new()' not supported in Unity 2020
-
-            return result;
-        }
         #endregion // API Methods
     }
 }
