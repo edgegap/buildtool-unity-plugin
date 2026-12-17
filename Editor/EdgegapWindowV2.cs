@@ -44,14 +44,14 @@ namespace Edgegap.Editor
             EdgegapWindowMetadata.LOG_LEVEL == EdgegapWindowMetadata.LogLevel.Debug;
         private bool _isApiTokenVerified; // Toggles the rest of the UI
         private bool _isVerifyingToken;
+        [NonSerialized]
+        private bool _uiCallbacksRegistered;
 
-        private GetRegistryCredentialsResult _credentials;
+        private GetRegistryResult _registry;
         private string _userExternalIp;
 
         private string _containerRegistryUrl;
         private string _containerProject;
-        private string _containerUsername;
-        private string _containerToken;
 
         private List<string> _localImages = null;
         private List<string> _storedAppNames = null;
@@ -509,6 +509,7 @@ namespace Edgegap.Editor
         /// </summary>
         private void registerUICallbacks()
         {
+            _uiCallbacksRegistered = true;
             _headerLogoImage.RegisterCallback<ClickEvent>(OpenGettingStartedUrl);
             _debugBtn.clickable.clicked += OnDebugBtnClick;
 
@@ -590,6 +591,13 @@ namespace Edgegap.Editor
         /// </summary>
         private void unregisterUICallbacks()
         {
+            // the window can be disabled before its UI was ever built (e.g. script reload)
+            if (!_uiCallbacksRegistered)
+            {
+                return;
+            }
+            _uiCallbacksRegistered = false;
+
             _headerLogoImage?.UnregisterCallback<ClickEvent>(OpenGettingStartedUrl);
             _debugBtn.clickable.clicked -= OnDebugBtnClick;
 
@@ -703,12 +711,10 @@ namespace Edgegap.Editor
             _deployAppVersionInput.SetValueWithoutNotify("");
 
             _isApiTokenVerified = false;
-            _credentials = null;
+            _registry = null;
             _userExternalIp = null;
             _containerRegistryUrl = null;
             _containerProject = null;
-            _containerUsername = null;
-            _containerToken = null;
             _localImages = null;
             _storedAppNames = null;
             _storedAppVersions = null;
@@ -826,7 +832,23 @@ namespace Edgegap.Editor
                 _apiToken,
                 EdgegapWindowMetadata.LOG_LEVEL
             );
-            EdgegapHttpResult initQuickStartResultCode = await wizardApi.InitQuickStart();
+            EdgegapHttpResult initQuickStartResultCode;
+            try
+            {
+                initQuickStartResultCode = await wizardApi.InitQuickStart();
+            }
+            catch (Exception e)
+            {
+                // e.g. no network: unlock the "Verify" btn again and tell the user
+                _signOutBtn.SetEnabled(true);
+                _isVerifyingToken = false;
+                UpdateUI();
+                Debug.LogWarning($"Edgegap API token verification failed: {e.Message}");
+                ShowErrorDialog(
+                    $"Couldn't reach Edgegap to verify your API token, please try again.\n\n{e.Message}"
+                );
+                return;
+            }
 
             _signOutBtn.SetEnabled(true);
             _isApiTokenVerified = initQuickStartResultCode.IsResultCode204;
@@ -835,17 +857,24 @@ namespace Edgegap.Editor
             if (!_isApiTokenVerified)
             {
                 UpdateUI();
+                ShowTokenVerificationError(initQuickStartResultCode);
                 return;
             }
 
-            // Verified: Let's see if we have active registry credentials // TODO: This will later be a result model
-            EdgegapHttpResult<GetRegistryCredentialsResult> getRegistryCredentialsResult =
-                await wizardApi.GetRegistryCredentials();
+            // Verified: look up the organization's registry (v3), creating it if it doesn't exist yet.
+            // Push credentials are short-lived: they are issued for each upload (see UploadImageCreateAppAsync).
+            EdgegapRegistryApi registryApi = getRegistryApi();
+            EdgegapHttpResult<GetRegistryResult> getRegistryResult = await registryApi.GetRegistry();
 
-            if (getRegistryCredentialsResult.IsResultCode200)
+            if (getRegistryResult.StatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                getRegistryResult = await registryApi.CreateRegistry();
+            }
+
+            if (getRegistryResult.IsResultCode200 || getRegistryResult.StatusCode == System.Net.HttpStatusCode.Created)
             {
                 // Success
-                _credentials = getRegistryCredentialsResult.Data;
+                _registry = getRegistryResult.Data;
                 EditorPrefs.SetString(
                     EdgegapWindowMetadata.API_TOKEN_KEY_STR,
                     Base64Encode(_apiToken)
@@ -854,24 +883,49 @@ namespace Edgegap.Editor
                 if (IsLogLevelDebug)
                     Debug.Log("SetContainerRegistryData");
 
-                if (_credentials == null)
-                    throw new Exception($"!{nameof(_credentials)}");
+                if (_registry == null)
+                    throw new Exception($"!{nameof(_registry)}");
 
-                _containerRegistryUrl = _credentials.RegistryUrl;
-                _containerProject = _credentials.Project;
-                _containerUsername = _credentials.Username;
-                _containerToken = _credentials.Token;
+                _containerRegistryUrl = _registry.RegistryHost;
+                _containerProject = _registry.Project;
                 Debug.Log("Edgegap API token verified successfully.");
             }
             else
             {
                 ShowErrorDialog(
-                    $"Couldn't retrieve Edgegap registry credentials, try re-logging.\n\n{getRegistryCredentialsResult.Data.ToString()}"
+                    $"Couldn't retrieve the Edgegap container registry, try re-logging.\n\nError {(int)getRegistryResult.StatusCode}: {getRegistryResult.ReasonPhrase}"
                 );
             }
 
             // Unlock the rest of the form, whether we prefill the container registry or not
             UpdateUI();
+        }
+
+        /// <summary>
+        /// Tells the user why the API token was refused, instead of only leaving the window disabled.
+        /// </summary>
+        private void ShowTokenVerificationError(EdgegapHttpResult result)
+        {
+            string apiMessage = null;
+            try
+            {
+                apiMessage = string.IsNullOrEmpty(result.Json) ? null : result.Error?.ErrorMessage;
+            }
+            catch (Exception)
+            {
+                // response body isn't the usual {"message": ""} json
+            }
+
+            string reason =
+                $"Error {(int)result.StatusCode}: "
+                + (string.IsNullOrEmpty(apiMessage) ? result.ReasonPhrase : apiMessage);
+
+            string hint = result.IsResultCode403
+                ? "This plugin requires a token created through the plugin's sign in, tokens created in the dashboard are not accepted."
+                : "Please sign in again to get a new token.";
+
+            Debug.LogWarning($"Edgegap API token verification failed. {reason}");
+            ShowErrorDialog($"Edgegap API token verification failed.\n\n{reason}\n\n{hint}");
         }
 
         /// <summary>
@@ -1021,12 +1075,15 @@ namespace Edgegap.Editor
                 BuildReport buildResult = EdgegapBuildUtils.BuildServer(folderName);
                 if (buildResult.summary.result != BuildResult.Succeeded)
                 {
-                    Debug.LogWarning(buildResult.summary.result.ToString());
+                    // surface the failure, otherwise the next steps fail later with unrelated errors
+                    throw new Exception(
+                        $"Server build did not succeed (result: {buildResult.summary.result}, "
+                            + $"errors: {buildResult.summary.totalErrors}). "
+                            + "See the Unity Console for details."
+                    );
                 }
-                else
-                {
-                    OnBuildContainerizeUploadSuccess(_serverBuildResultLabel, "Build succeeded.");
-                }
+
+                OnBuildContainerizeUploadSuccess(_serverBuildResultLabel, "Build succeeded.");
 
                 _containerizeFoldout.SetValueWithoutNotify(true);
                 _buildPathInput.SetValueWithoutNotify(_buildPathInputDefault);
@@ -1630,24 +1687,52 @@ namespace Edgegap.Editor
                 string imageRepo = $"{_containerProject}/{_serverImageNameInput.value}";
                 string tag = _serverImageTagInput.value;
 
-                bool isDockerLoginSuccess = await EdgegapBuildUtils.LoginContainerRegistry(
-                    _containerRegistryUrl,
-                    _containerUsername,
-                    _containerToken,
-                    status => ShowWorkInProgress("Logging into container registry.", status)
-                );
+                // short-lived push credentials (v3): issued for this upload, deleted right after the push
+                EdgegapRegistryApi registryApi = getRegistryApi();
+                EdgegapHttpResult<ShortLivedRegistryCredentialsResult> issued =
+                    await registryApi.IssueShortLivedCredentials();
 
-                if (!isDockerLoginSuccess)
+                if (!issued.IsResultCode200 && issued.StatusCode != System.Net.HttpStatusCode.Created)
                 {
-                    throw new Exception("Docker authorization failed (see logs).");
+                    throw new Exception(
+                        $"Couldn't get registry credentials (Error {(int)issued.StatusCode}: {issued.ReasonPhrase})."
+                    );
                 }
 
-                string pushError = await EdgegapBuildUtils.RunCommand_DockerPush(
-                    _containerRegistryUrl,
-                    imageRepo,
-                    tag,
-                    status => ShowWorkInProgress("Pushing Docker Image", status)
-                );
+                ShortLivedRegistryCredentialsResult pushCredentials = issued.Data;
+                string pushError;
+                try
+                {
+                    bool isDockerLoginSuccess = await EdgegapBuildUtils.LoginContainerRegistry(
+                        _containerRegistryUrl,
+                        pushCredentials.Username,
+                        pushCredentials.Secret,
+                        status => ShowWorkInProgress("Logging into container registry.", status)
+                    );
+
+                    if (!isDockerLoginSuccess)
+                    {
+                        throw new Exception("Docker authorization failed (see logs).");
+                    }
+
+                    pushError = await EdgegapBuildUtils.RunCommand_DockerPush(
+                        _containerRegistryUrl,
+                        imageRepo,
+                        tag,
+                        status => ShowWorkInProgress("Pushing Docker Image", status)
+                    );
+                }
+                finally
+                {
+                    try
+                    {
+                        await registryApi.DeleteShortLivedCredentials(pushCredentials.Id);
+                    }
+                    catch (Exception e)
+                    {
+                        Debug.LogWarning($"Couldn't delete the short-lived registry credentials: {e.Message}");
+                    }
+                }
 
                 if (!string.IsNullOrEmpty(pushError.Trim()))
                 {
@@ -1691,23 +1776,27 @@ namespace Edgegap.Editor
                     }
                 }
 
-                OpenEdgegapURL(
-                    string.Join(
-                        "",
-                        new string[]
-                        {
-                            EdgegapWindowMetadata.EDGEGAP_CREATE_APP_BASE_URL,
-                            _createAppNameInput.value,
-                            "/versions/create/",
-                            $"?name={_serverImageTagInput.value}",
-                            $"&imageRepo={imageRepo}",
-                            $"&dockerTag={tag}",
-                            $"&vCPU=1",
-                            $"&memory=1",
-                        }
-                    )
+                // app version through the API (pulls from the Edgegap registry, no login to store)
+                ShowWorkInProgress("Create Application", "Creating the app version");
+                EdgegapHttpResult<UpsertAppVersionResult> versionResult =
+                    await appApi.UpsertEdgegapRegistryVersion(
+                        _createAppNameInput.value,
+                        _serverImageTagInput.value,
+                        imageRepo,
+                        tag
+                    );
+
+                if (!versionResult.IsResultCode200 && versionResult.StatusCode != System.Net.HttpStatusCode.Created)
+                {
+                    throw new Exception(
+                        $"Couldn't create the app version (Error {(int)versionResult.StatusCode}: {versionResult.ReasonPhrase}): {versionResult.Json}"
+                    );
+                }
+
+                Debug.Log(
+                    $"Edgegap app version '{_serverImageTagInput.value}' of '{_createAppNameInput.value}' now points to {imageRepo}:{tag}."
+                    + " Adjust its ports or resources in the dashboard or with PATCH /v1/app/{app}/version/{version} if your server needs other values."
                 );
-                ;
 
                 _deployAppFoldout.SetValueWithoutNotify(true);
                 _deployAppNameInput.SetValueWithoutNotify(_createAppNameInput.value);
