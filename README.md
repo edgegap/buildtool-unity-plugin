@@ -78,6 +78,27 @@ To take full advantage of our Unity plugin's build features, you will need to:
 
 From here, we recommend following our [Unity Plugin Guide](https://docs.edgegap.com/docs/tools-and-integrations/unity-plugin-guide) to get your first dedicated server deployed.
 
+### Container registry (API v3)
+
+The upload step of the plugin uses the Edgegap API v3 container registry:
+
+1. `GET /v3/container-registry` returns the registry host and your project (the plugin creates it with `POST /v3/container-registry` if it does not exist yet),
+2. `POST /v3/container-registry/short-lived-credentials` issues credentials for this upload,
+3. the plugin runs `docker login --password-stdin` and `docker push` with them,
+4. `DELETE /v3/container-registry/short-lived-credentials/{id}` removes the credentials right after the push.
+
+To push an image yourself with the same calls (`EDGEGAP_API_TOKEN` holds your API token, including its `token ` prefix):
+
+```bash
+CRED=$(curl -s -X POST https://api.edgegap.com/v3/container-registry/short-lived-credentials \
+  -H "Authorization: $EDGEGAP_API_TOKEN" -H "Content-Type: application/json" -d '{"label":"my-push"}')
+HOST=$(echo "$CRED" | jq -r .registry_host); PROJECT=$(echo "$CRED" | jq -r .project)
+echo "$CRED" | jq -r .secret | docker login "$HOST" -u "$(echo "$CRED" | jq -r .username)" --password-stdin
+docker push "$HOST/$PROJECT/my-server:20261216-1200"
+curl -s -X DELETE "https://api.edgegap.com/v3/container-registry/short-lived-credentials/$(echo "$CRED" | jq -r .id)" \
+  -H "Authorization: $EDGEGAP_API_TOKEN"
+```
+
 ### Update the Plugin in Unity
 
 If you've installed using git, to update our plugin, locate it in Unity's **Package Manager** window and click **Update**. Wait for the process to complete and you're good to go!
