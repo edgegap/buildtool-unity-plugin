@@ -308,7 +308,7 @@ namespace Edgegap
             return error ?? "";
         }
 
-        static async Task RunCommand(string command, string arguments, Action<string> outputReciever = null, Action<string> errorReciever = null)
+        static async Task RunCommand(string command, string arguments, Action<string> outputReciever = null, Action<string> errorReciever = null, string stdinInput = null)
         {
             ProcessStartInfo startInfo = new ProcessStartInfo()
             {
@@ -316,6 +316,7 @@ namespace Edgegap
                 Arguments = arguments,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
+                RedirectStandardInput = stdinInput != null,
                 UseShellExecute = false,
                 CreateNoWindow = true,
             };
@@ -356,6 +357,12 @@ namespace Edgegap
             proc.Start();
             proc.BeginOutputReadLine();
             proc.BeginErrorReadLine();
+
+            if (stdinInput != null)
+            {
+                proc.StandardInput.Write(stdinInput);
+                proc.StandardInput.Close();
+            }
 
             while (!proc.HasExited)
             {
@@ -402,7 +409,7 @@ namespace Edgegap
         ///
         /// <param name="registryUrl">ex: "registry.edgegap.com"</param>
         /// <param name="repoUsername">ex: "robot$mycompany-asdf+client-push"</param>
-        /// <param name="repoPasswordToken">Different from ApiToken; sometimes called "Container Registry Password"</param>
+        /// <param name="repoPasswordToken">Short-lived registry credentials secret (v3), different from ApiToken</param>
         /// <param name="onStatusUpdate">Log stream</param>
         // MIRROR CHANGE: CROSS PLATFORM SUPPORT
         static async Task<bool> RunCommand_DockerLogin(
@@ -411,17 +418,15 @@ namespace Edgegap
             string repoPasswordToken,
             Action<string> outputReciever = null, Action<string> errorReciever = null)
         {
-            // TODO: Use --password-stdin for security (!) This is no easy task for child Process | https://stackoverflow.com/q/51489359/6541639
-            // (!) Don't use single quotes for cross-platform support (works unexpectedly in `cmd`).
-
+            // The password goes through stdin, so it never shows in the process list or the docker command line.
             try
             {
 #if UNITY_EDITOR_WIN
-                await RunCommand("cmd.exe", $"/c docker login -u \"{repoUsername}\" --password \"{repoPasswordToken}\" \"{registryUrl}\"", outputReciever, errorReciever);
+                await RunCommand("docker.exe", $"login -u \"{repoUsername}\" --password-stdin \"{registryUrl}\"", outputReciever, errorReciever, repoPasswordToken);
 #elif UNITY_EDITOR_OSX
-                await RunCommand("/bin/bash", $"-c \"docker login -u '{repoUsername}' --password '{repoPasswordToken}' '{registryUrl}'\"", outputReciever, errorReciever);
+                await RunCommand("/bin/bash", $"-c \"docker login -u '{repoUsername}' --password-stdin '{registryUrl}'\"", outputReciever, errorReciever, repoPasswordToken);
 #elif UNITY_EDITOR_LINUX
-                await RunCommand("/bin/bash", $"-c \"docker login -u '{repoUsername}' --password '{repoPasswordToken}' '{registryUrl}'\"", outputReciever, errorReciever);
+                await RunCommand("/bin/bash", $"-c \"docker login -u '{repoUsername}' --password-stdin '{registryUrl}'\"", outputReciever, errorReciever, repoPasswordToken);
 #else
                 Debug.LogError("The platform is not supported yet.");
 #endif
@@ -441,7 +446,7 @@ namespace Edgegap
         /// </summary>
         /// <param name="registryUrl">ex: "registry.edgegap.com"</param>
         /// <param name="repoUsername">ex: "robot$mycompany-asdf+client-push"</param>
-        /// <param name="repoPasswordToken">Different from ApiToken; sometimes called "Container Registry Password"</param>
+        /// <param name="repoPasswordToken">Short-lived registry credentials secret (v3), different from ApiToken</param>
         /// <param name="onStatusUpdate">Log stream</param>
         /// <returns>isSuccess</returns>
         public static async Task<bool> LoginContainerRegistry(
@@ -452,7 +457,7 @@ namespace Edgegap
         {
             string error = null;
             await RunCommand_DockerLogin(registryUrl, repoUsername, repoPasswordToken, onStatusUpdate, msg => error = msg); // MIRROR CHANGE
-            if (error.ToLowerInvariant().Contains("error") || error.ToLowerInvariant().Contains("invalid"))
+            if (!string.IsNullOrEmpty(error) && (error.ToLowerInvariant().Contains("error") || error.ToLowerInvariant().Contains("invalid")))
             {
                 throw new Exception(error);
             }
